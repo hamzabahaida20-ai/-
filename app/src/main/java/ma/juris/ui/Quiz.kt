@@ -1,0 +1,738 @@
+@file:OptIn(ExperimentalMaterial3Api::class)
+
+package ma.juris.ui
+
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.AlertDialog
+import ma.juris.data.LawEntity
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.clip
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material.icons.filled.Calculate
+import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.EmojiEvents
+import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.background
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.FormatQuote
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.Cancel
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RemoveCircleOutline
+import androidx.compose.material.icons.filled.School
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import androidx.navigation.NavHostController
+import kotlinx.coroutines.launch
+import ma.juris.JurisApp
+import ma.juris.core.ArabicText
+import ma.juris.quiz.QuizQuestion
+import ma.juris.quiz.SeenSnapshot
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.Random
+import ma.juris.data.SettingsStore
+import ma.juris.ui.theme.brand
+
+enum class Outcome { CORRECT, WRONG, BLANK }
+
+/**
+ * جلسة اختبار واحدة. الأسئلة تُولَّد في كل مرة من نصوص مواد القانون (ملف JSON الخاص به) بمحرك ديناميكي،
+ * وتُخلَط ترتيباً وخيارات، ولا يُعاد سؤال سبق عرضه ما دامت صيغ جديدة ممكنة (سجل الأسئلة في user.db).
+ * عدد الأسئلة 0 = اختبار مفتوح يتجدد باستمرار حتى يضغط المستخدم «إنهاء».
+ * القاعدة: السؤال «صحيح» فقط إذا طابقت اختياراتك مجموعة الإجابات الصحيحة تماماً؛
+ * «جميع الأجوبة خاطئة» إجابة بحد ذاتها (صحيحة حين لا يصح أي خيار)؛ وترك السؤال دون اختيار = بدون جواب.
+ */
+class QuizViewModel(private val app: JurisApp, val lawId: String) : ViewModel() {
+    var loading by mutableStateOf(true)
+    var questions by mutableStateOf<List<QuizQuestion>>(emptyList())
+    var index by mutableIntStateOf(0)
+    var finished by mutableStateOf(false)
+    var mode by mutableIntStateOf(0)
+    var lawTitle by mutableStateOf("")
+    var lawLabel by mutableStateOf("الفصل")
+    /** العدد المطلوب؛ 0 = مفتوح. */
+    var requested by mutableIntStateOf(20)
+    var generating by mutableStateOf(false)
+    val picked = mutableStateMapOf<Int, Set<String>>()
+    val none = mutableStateMapOf<Int, Boolean>()
+
+    private var maxIndex = 0
+    private var session = 0
+    private val shownMarked = HashSet<String>()
+    private val sessionFps = HashSet<String>()
+    private val sessionShown = HashMap<String, Int>()
+    private val sessionKinds = HashMap<String, MutableSet<String>>()
+
+    val endless: Boolean get() = requested == 0
+    /** العدد الكلي المعروض في الشريط (بعد التقليص عند الإنهاء). */
+    val total: Int get() = if (endless || finished) questions.size else maxOf(requested, 1)
+    val isLast: Boolean get() = !endless && index >= requested - 1
+
+    init { start() }
+
+    fun start() {
+        val my = ++session
+        viewModelScope.launch {
+            loading = true
+            finished = false
+            index = 0
+            maxIndex = 0
+            picked.clear()
+            none.clear()
+            shownMarked.clear()
+            sessionFps.clear()
+            sessionShown.clear()
+            sessionKinds.clear()
+            val s = app.settings.current()
+            mode = s.quizMode
+            requested = s.quizCount
+            val law = app.repo.law(lawId)
+            lawTitle = law?.title ?: ""
+            lawLabel = law?.articleLabel ?: "الفصل"
+            val first = generate(if (requested == 0) BATCH else minOf(requested, BATCH))
+            if (my != session) return@launch
+            questions = first
+            loading = false
+            onShown()
+        }
+    }
+
+    /** يولّد دفعة أسئلة جديدة بعيداً عما سبق عرضه وعما وُلّد في هذه الجلسة. */
+    private suspend fun generate(n: Int): List<QuizQuestion> {
+        val eng = app.repo.quizEngine(lawId) ?: return emptyList()
+        val base = app.repo.quizSnapshot(lawId)
+        val shown = HashMap(base.articleShown)
+        for ((k, v) in sessionShown) shown.merge(k, v, Int::plus)
+        val kinds = HashMap<String, MutableSet<String>>()
+        for ((k, v) in base.articleKinds) kinds[k] = HashSet(v)
+        for ((k, v) in sessionKinds) kinds.getOrPut(k) { HashSet() }.addAll(v)
+        val snap = SeenSnapshot(base.fingerprints + sessionFps, shown, kinds, base.articleWrong)
+        val out = withContext(Dispatchers.Default) { eng.generate(n, snap, Random()) }
+        for (q in out) {
+            sessionFps.add(q.fingerprint)
+            for (k in q.sources) { sessionShown.merge(k, 1, Int::plus); sessionKinds.getOrPut(k) { HashSet() }.add(q.kind.code) }
+        }
+        return out
+    }
+
+    /** يُستدعى كلما ظهر سؤال: يسجّله في سجل الأسئلة، ويجلب الدفعة التالية مسبقاً عند الاقتراب من النهاية. */
+    fun onShown() {
+        val q = questions.getOrNull(index) ?: return
+        if (index > maxIndex) maxIndex = index
+        if (shownMarked.add(q.fingerprint)) viewModelScope.launch { app.repo.quizMarkShown(q) }
+        val want = if (endless) Int.MAX_VALUE else requested
+        if (!generating && questions.size < want && index >= questions.size - 4) {
+            val my = session
+            viewModelScope.launch {
+                generating = true
+                val more = generate(minOf(BATCH, if (endless) BATCH else requested - questions.size))
+                if (my == session) {
+                    if (more.isNotEmpty()) questions = questions + more
+                    else if (!endless) requested = questions.size   // القانون لا يتّسع لأكثر من ذلك
+                }
+                generating = false
+            }
+        }
+    }
+
+    /** هل يوجد سؤال تالٍ جاهز؟ */
+    val hasNext: Boolean get() = index + 1 < questions.size
+
+    fun finish() {
+        if (finished) return
+        if (endless || questions.size > maxIndex + 1) questions = questions.take(maxIndex + 1)
+        finished = true
+        val snapshot = questions.toList()
+        viewModelScope.launch {
+            snapshot.forEachIndexed { i, q ->
+                when (outcome(i)) {
+                    Outcome.CORRECT -> app.repo.quizRecordOutcome(q, true)
+                    Outcome.WRONG -> app.repo.quizRecordOutcome(q, false)
+                    Outcome.BLANK -> {}
+                }
+            }
+        }
+    }
+
+    /** اختيار خيار: كل الأسئلة متعددة الاختيار (قد يصح خيار واحد أو أكثر أو لا شيء)؛ الضغط ثانية يلغي الاختيار. */
+    fun select(optionId: String) {
+        val cur = picked[index].orEmpty()
+        picked[index] = if (optionId in cur) cur - optionId else cur + optionId
+        none[index] = false
+    }
+
+    fun toggleNone() {
+        val now = none[index] == true
+        none[index] = !now
+        if (!now) picked[index] = emptySet()
+    }
+
+    fun outcome(i: Int): Outcome {
+        val sel = picked[i].orEmpty()
+        val nn = none[i] == true
+        if (sel.isEmpty() && !nn) return Outcome.BLANK
+        return if (sel == questions[i].correct) Outcome.CORRECT else Outcome.WRONG
+    }
+
+    val correctCount: Int get() = questions.indices.count { outcome(it) == Outcome.CORRECT }
+    val wrongCount: Int get() = questions.indices.count { outcome(it) == Outcome.WRONG }
+    val blankCount: Int get() = questions.indices.count { outcome(it) == Outcome.BLANK }
+
+    /** النظام العادي: +1 للصحيح فقط. النظام الكندي: +1 للصحيح و −1 للخاطئ، والمتروك 0. */
+    val score: Int get() = correctCount - if (mode == 1) wrongCount else 0
+
+    companion object {
+        private const val BATCH = 20
+        fun factory(app: JurisApp, lawId: String): ViewModelProvider.Factory = viewModelFactory {
+            initializer { QuizViewModel(app, lawId) }
+        }
+    }
+}
+
+// ───────────────────────── قائمة القوانين المتاحة للاختبار ─────────────────────────
+
+@Composable
+fun QuizzesScreen(nav: NavHostController) {
+    val app = rememberApp()
+    val laws by app.repo.laws.collectAsState(initial = emptyList())
+    val settings by app.settings.flow.collectAsState(initial = SettingsStore.Settings())
+    val scope = rememberCoroutineScope()
+    var q by remember { mutableStateOf("") }
+    val historyTotal by app.repo.quizHistoryTotal.collectAsState(initial = 0)
+    var clearDialog by remember { mutableStateOf(false) }
+    // كل قانون محمّل في التطبيق له اختبار: تُولَّد أسئلته من نص مواده نفسه
+    val withQuiz = laws
+    val shown = remember(withQuiz, q) {
+        if (q.isBlank()) withQuiz else {
+            val n = ArabicText.normalize(q)
+            withQuiz.filter { ArabicText.normalize(it.title).contains(n) }
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        ScreenHero("الاختبارات", "اختبر فهمك للقوانين المغربية", Icons.Filled.School, iconSize = 72) {
+            HeroSearchField(q, { q = it }, "بحث عن اختبار...")
+        }
+        when {
+            withQuiz.isEmpty() -> EmptyState(
+                "لا توجد اختبارات متاحة بعد. تظهر هنا القوانين المحمّلة في التطبيق، وتُولَّد أسئلتها من نص موادّها.",
+                icon = Icons.Filled.School,
+            )
+            else -> LazyColumn(
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                // شريط الإحصاءات: عدد الاختبارات المتاحة وعدد أسئلة كل اختبار
+                item {
+                    Surface(shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)) {
+                        Row(Modifier.fillMaxWidth().padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            QuizStat(Icons.Filled.BarChart, "${withQuiz.size}", "قوانين للاختبار", Modifier.weight(1f))
+                            Box(Modifier.width(1.dp).height(44.dp).background(MaterialTheme.colorScheme.outlineVariant))
+                            QuizStat(Icons.Filled.EmojiEvents, if (settings.quizCount == 0) "مفتوح" else "${settings.quizCount}", if (settings.quizCount == 0) "اختبار بلا نهاية" else "سؤالاً في كل اختبار", Modifier.weight(1f))
+                        }
+                    }
+                }
+                if (shown.isEmpty()) item { EmptyState("لا يوجد اختبار بهذا الاسم.", icon = Icons.Filled.Search) }
+                items(shown.chunked(2), key = { row -> row.first().id }) { row ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        row.forEach { law ->
+                            QuizGradientCard(
+                                law = law,
+                                subtitle = "أسئلة متجددة بلا حدود",
+                                onClick = { nav.navigate("quiz/${law.id}") },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (row.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                }
+                // إعدادات الاختبار: تظهر هنا فقط (عدد الأسئلة يُكتب بالضغط عليه، ونظام التنقيط يُختار من قائمة)
+                item {
+                    var countDialog by remember { mutableStateOf(false) }
+                    var modeMenu by remember { mutableStateOf(false) }
+                    Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)) {
+                        Column(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                QuickSetting(Icons.Filled.Checklist, "عدد الأسئلة", if (settings.quizCount == 0) "مفتوح" else "${settings.quizCount}", Modifier.weight(1f)) { countDialog = true }
+                                Box(Modifier.width(1.dp).height(40.dp).background(MaterialTheme.colorScheme.outlineVariant))
+                                Box(Modifier.weight(1f)) {
+                                    QuickSetting(
+                                        Icons.Filled.Calculate, "نظام التنقيط", if (settings.quizMode == 1) "كندي" else "عادي", Modifier.fillMaxWidth(),
+                                    ) { modeMenu = true }
+                                    DropdownMenu(expanded = modeMenu, onDismissRequest = { modeMenu = false }) {
+                                        DropdownMenuItem(
+                                            text = { Text("عادي: +1 للصحيح، 0 للخاطئ أو المتروك") },
+                                            onClick = { modeMenu = false; scope.launch { app.settings.setQuizMode(0) } },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("كندي: +1 للصحيح، −1 للخاطئ، 0 للمتروك") },
+                                            onClick = { modeMenu = false; scope.launch { app.settings.setQuizMode(1) } },
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                "تُصاغ الأسئلة في كل مرة من نصوص مواد القانون نفسه، ولا يُعاد سؤال سبق عرضه ما دامت صيغ جديدة ممكنة. " +
+                                    "اكتب 0 في «عدد الأسئلة» لاختبار مفتوح يتجدد حتى تضغط «إنهاء».",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            )
+                            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "سجل الأسئلة السابقة: $historyTotal سؤالاً",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.weight(1f).padding(start = 8.dp),
+                                )
+                                TextButton(onClick = { clearDialog = true }, enabled = historyTotal > 0) { Text("مسح السجل") }
+                            }
+                        }
+                    }
+                    if (countDialog) {
+                        var text by remember { mutableStateOf(settings.quizCount.toString()) }
+                        AlertDialog(
+                            onDismissRequest = { countDialog = false },
+                            title = { Text("عدد أسئلة الاختبار") },
+                            text = {
+                                OutlinedTextField(
+                                    value = text,
+                                    onValueChange = { v -> text = digitsOnly(v).take(3) },
+                                    singleLine = true,
+                                    label = { Text("من 1 إلى 500، أو 0 لاختبار مفتوح") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    val n = text.toIntOrNull()
+                                    if (n != null && n >= 0) scope.launch { app.settings.setQuizCount(n.coerceIn(0, 500)) }
+                                    countDialog = false
+                                }) { Text("حفظ") }
+                            },
+                            dismissButton = { TextButton(onClick = { countDialog = false }) { Text("إلغاء") } },
+                        )
+                    }
+                    if (clearDialog) {
+                        AlertDialog(
+                            onDismissRequest = { clearDialog = false },
+                            title = { Text("مسح سجل الأسئلة؟") },
+                            text = { Text("بعد المسح قد تظهر لك أسئلة سبق أن رأيتها، ويبدأ ترجيح المواد الأقل ظهوراً من جديد.") },
+                            confirmButton = {
+                                TextButton(onClick = { scope.launch { app.repo.quizHistoryClear() }; clearDialog = false }) { Text("مسح") }
+                            },
+                            dismissButton = { TextButton(onClick = { clearDialog = false }) { Text("إلغاء") } },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuizStat(icon: ImageVector, value: String, label: String, modifier: Modifier = Modifier) {
+    val cs = MaterialTheme.colorScheme
+    Row(modifier, horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, contentDescription = null, tint = cs.primary, modifier = Modifier.size(30.dp))
+        Spacer(Modifier.size(10.dp))
+        Column {
+            Text(value, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onPrimaryContainer)
+            Text(label, style = MaterialTheme.typography.labelMedium, color = cs.onPrimaryContainer.copy(alpha = 0.8f))
+        }
+    }
+}
+
+@Composable
+private fun QuickSetting(icon: ImageVector, title: String, value: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Column(
+        modifier.clickable(onClick = onClick).padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Icon(icon, contentDescription = null, tint = cs.primary, modifier = Modifier.size(22.dp))
+        Text(title, style = MaterialTheme.typography.labelSmall, color = cs.onPrimaryContainer.copy(alpha = 0.8f))
+        Text(value, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = cs.onPrimaryContainer)
+    }
+}
+
+/** بطاقة اختبار بتدرّج لوني: أيقونة القانون في أعلى اليمين، الاسم وعدد الأسئلة، ودائرة بيضاء بسهم في أسفل اليسار. */
+@Composable
+private fun QuizGradientCard(law: LawEntity, subtitle: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val (c1, c2) = lawGradient(law.id)
+    Box(
+        modifier
+            .height(150.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .background(Brush.linearGradient(listOf(c1, c2)))
+            .clickable(onClick = onClick)
+            .padding(16.dp),
+    ) {
+        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.SpaceBetween) {
+            Icon(lawIcon(law.id), contentDescription = null, tint = Color.White.copy(alpha = 0.95f), modifier = Modifier.size(34.dp))
+            Column {
+                Text(law.title, style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = Color.White.copy(alpha = 0.9f))
+            }
+        }
+        Box(
+            Modifier.align(Alignment.BottomEnd).size(34.dp).clip(CircleShape).background(Color.White),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = c2, modifier = Modifier.size(22.dp))
+        }
+    }
+}
+
+// ───────────────────────── شاشة الاختبار ─────────────────────────
+
+@Composable
+fun QuizScreen(nav: NavHostController, lawId: String) {
+    val app = rememberApp()
+    val vm: QuizViewModel = viewModel(key = "quiz-$lawId", factory = QuizViewModel.factory(app, lawId))
+
+    Column(Modifier.fillMaxSize()) {
+        AppTopBar(if (vm.lawTitle.isNotEmpty()) vm.lawTitle else "الاختبار", onBack = { nav.popBackStack() })
+        when {
+            vm.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+            vm.questions.isEmpty() -> EmptyState("تعذّر توليد أسئلة من نص هذا القانون. تأكد من أن مواده محمّلة في التطبيق.", icon = Icons.Filled.School)
+            vm.finished -> QuizResult(nav, vm)
+            else -> QuizQuestionPage(vm)
+        }
+    }
+}
+
+@Composable
+private fun QuizQuestionPage(vm: QuizViewModel) {
+    LaunchedEffect(vm.index, vm.questions.size) { vm.onShown() }
+    val q = vm.questions[vm.index]
+    val sel = vm.picked[vm.index].orEmpty()
+    val nn = vm.none[vm.index] == true
+    val cs = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxSize()) {
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge, color = cs.primaryContainer) {
+                Column(Modifier.padding(horizontal = 20.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(vm.lawTitle, style = MaterialTheme.typography.labelLarge, color = cs.onPrimaryContainer.copy(alpha = 0.75f))
+                            Text("السؤال ${vm.index + 1}", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onPrimaryContainer)
+                        }
+                        Surface(shape = CircleShape, color = cs.surface) {
+                            Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(Icons.Filled.School, contentDescription = null, tint = cs.primary, modifier = Modifier.size(16.dp))
+                                Text(if (vm.endless) "${vm.index + 1}" else "${vm.index + 1} / ${vm.total}", style = MaterialTheme.typography.labelLarge, color = cs.primary)
+                            }
+                        }
+                    }
+                    if (!vm.endless) LinearProgressIndicator(
+                        progress = { (vm.index + 1f) / vm.total },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = cs.primary,
+                        trackColor = cs.onPrimaryContainer.copy(alpha = 0.15f),
+                    )
+                }
+            }
+            FlatCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Filled.FormatQuote, contentDescription = null, tint = MaterialTheme.brand.accent, modifier = Modifier.size(28.dp))
+                    Text(
+                        q.text,
+                        style = MaterialTheme.typography.titleMedium,
+                        lineHeight = MaterialTheme.typography.titleMedium.lineHeight * 1.25f,
+                    )
+                }
+            }
+            Text(
+                "اختر كل ما يصح: قد توجد إجابة صحيحة واحدة أو أكثر، وقد تكون كل الخيارات صحيحة أو خاطئة. " +
+                    if (vm.mode == 1) "صحيحة +1 • خاطئة −1 • بدون جواب 0" else "صحيحة +1 • خاطئة 0 • بدون جواب 0",
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.onSurfaceVariant,
+            )
+            // الخيارات مرقّمة 1، 2، 3…، والأخير ثابت دائماً: «جميع الأجوبة خاطئة»
+            q.options.forEachIndexed { i, o ->
+                NumberedChoice(i + 1, o.text, checked = o.id in sel) { vm.select(o.id) }
+            }
+            NumberedChoice(q.options.size + 1, "جميع الأجوبة خاطئة", checked = nn, emphasized = true) { vm.toggleNone() }
+        }
+        Surface(shadowElevation = 12.dp, color = cs.surface, shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
+          Column {
+            Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedButton(
+                    onClick = { vm.index-- },
+                    enabled = vm.index > 0,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(50),
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.size(8.dp))
+                    Text("السابق")
+                }
+                val last = vm.isLast
+                val waiting = !last && !vm.hasNext
+                Button(
+                    onClick = { if (last) vm.finish() else vm.index++ },
+                    enabled = !waiting,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(50),
+                ) {
+                    Text(if (last) "إنهاء الاختبار" else if (waiting) "جارٍ التوليد…" else if (sel.isEmpty() && !nn) "تخطّي" else "التالي")
+                    if (!last && !waiting) {
+                        Spacer(Modifier.size(8.dp))
+                        Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
+            if (vm.endless) {
+                TextButton(onClick = { vm.finish() }, modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+                    Text("إنهاء الاختبار وعرض النتيجة")
+                }
+            }
+          }
+        }
+    }
+}
+
+@Composable
+private fun NumberedChoice(number: Int, text: String, checked: Boolean, emphasized: Boolean = false, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Surface(
+        onClick = onClick,
+        shape = MaterialTheme.shapes.large,
+        color = if (checked) cs.primaryContainer else cs.surface,
+        border = BorderStroke(if (checked) 1.5.dp else 1.dp, if (checked) cs.primary else cs.outlineVariant),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                Modifier.size(32.dp).clip(CircleShape).background(if (checked) cs.primary else cs.surfaceVariant),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("$number", fontWeight = FontWeight.Bold, color = if (checked) cs.onPrimary else cs.onSurfaceVariant)
+            }
+            Text(
+                text,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = if (emphasized) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (checked) cs.onPrimaryContainer else cs.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+// ───────────────────────── النتيجة والمراجعة ─────────────────────────
+
+@Composable
+private fun QuizResult(nav: NavHostController, vm: QuizViewModel) {
+    val app = rememberApp()
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val cs = MaterialTheme.colorScheme
+    val b = MaterialTheme.brand
+    val total = vm.questions.size
+
+    fun openSource(src: String) {
+        scope.launch {
+            val list = app.repo.articles(vm.lawId)
+            val key = ArabicText.articleKey(src)
+            val i = list.indexOfFirst { it.number == src || it.numberKey == key }
+            if (i >= 0) nav.navigate("reader/${vm.lawId}/$i")
+            else Toast.makeText(ctx, "تعذّر العثور على المادة", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            FlatCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.fillMaxWidth().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("نتيجتك", style = MaterialTheme.typography.labelLarge, color = cs.onSurfaceVariant)
+                    Text("${vm.score} / $total", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold, color = cs.primary)
+                    Text(
+                        if (vm.mode == 1) "النظام الكندي: +1 للصحيح، −1 للخاطئ، 0 لما تركته" else "النظام العادي: +1 للصحيح، 0 للخاطئ أو المتروك",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.size(8.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        Stat("صحيحة", vm.correctCount, b.success)
+                        Stat("خاطئة", vm.wrongCount, cs.error)
+                        Stat("بدون جواب", vm.blankCount, cs.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+        item {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Button(onClick = { vm.start() }, modifier = Modifier.weight(1f), shape = MaterialTheme.shapes.large) {
+                    Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.size(8.dp))
+                    Text("اختبار جديد")
+                }
+                OutlinedButton(onClick = { nav.popBackStack() }, modifier = Modifier.weight(1f), shape = MaterialTheme.shapes.large) {
+                    Text("قانون آخر")
+                }
+            }
+        }
+        item { SectionTitle("مراجعة الإجابات") }
+        items(total) { i ->
+            val q = vm.questions[i]
+            val out = vm.outcome(i)
+            val sel = vm.picked[i].orEmpty()
+            val saidNone = vm.none[i] == true
+            FlatCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val (icon, tint, label) = when (out) {
+                            Outcome.CORRECT -> Triple(Icons.Filled.CheckCircle, b.success, "إجابة صحيحة")
+                            Outcome.WRONG -> Triple(Icons.Filled.Cancel, cs.error, "إجابة خاطئة")
+                            Outcome.BLANK -> Triple(Icons.Filled.RemoveCircleOutline, cs.onSurfaceVariant, "بدون جواب")
+                        }
+                        Icon(icon, contentDescription = null, tint = tint)
+                        Text("${i + 1}. $label", fontWeight = FontWeight.Bold, color = tint)
+                    }
+                    Text(q.text, style = MaterialTheme.typography.titleSmall)
+                    q.options.forEach { o ->
+                        val isCorrect = o.id in q.correct
+                        val chosen = o.id in sel
+                        val tint = when {
+                            isCorrect -> b.success
+                            chosen -> cs.error
+                            else -> cs.onSurfaceVariant
+                        }
+                        Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(
+                                if (isCorrect) Icons.Filled.CheckCircle else if (chosen) Icons.Filled.Cancel else Icons.Filled.RemoveCircleOutline,
+                                contentDescription = if (isCorrect) "صحيح" else if (chosen) "اخترته وهو خاطئ" else "خاطئ",
+                                tint = tint,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                o.text + if (chosen) "  (اختيارك)" else "",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (isCorrect || chosen) tint else cs.onSurface,
+                                fontWeight = if (isCorrect) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        }
+                    }
+                    if (q.correct.isEmpty()) {
+                        Text(
+                            if (saidNone) "الصواب: جميع الأجوبة خاطئة (اخترته)" else "الصواب: جميع الأجوبة خاطئة",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = b.success,
+                        )
+                    }
+                    if (q.sources.isNotEmpty()) {
+                        Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Filled.MenuBook, contentDescription = null, tint = cs.primary, modifier = Modifier.size(20.dp))
+                            Text(
+                                "السند القانوني: " + q.sources.joinToString("، ") { articleTitle(vm.lawLabel, it) } + " من " + vm.lawTitle,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = cs.primary,
+                            )
+                        }
+                    }
+                    if (q.explanation.isNotBlank()) {
+                        Surface(shape = MaterialTheme.shapes.medium, color = cs.surfaceVariant) {
+                            Text(q.explanation, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.fillMaxWidth().padding(12.dp))
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        q.sources.forEach { src ->
+                            TextButton(onClick = { openSource(src) }) {
+                                Icon(Icons.Filled.MenuBook, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.size(6.dp))
+                                Text("فتح المادة $src")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        item { Spacer(Modifier.size(12.dp)) }
+    }
+}
+
+@Composable
+private fun Stat(label: String, value: Int, color: Color) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text("$value", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = color)
+        Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}

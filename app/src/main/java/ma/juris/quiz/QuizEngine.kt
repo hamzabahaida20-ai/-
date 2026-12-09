@@ -1,0 +1,693 @@
+package ma.juris.quiz
+
+import java.util.Random
+
+/**
+ * محرك توليد أسئلة QCM ديناميكي: يبني كل سؤال من نص مواد القانون (المستخرج من ملف JSON الخاص به) فقط،
+ * ويتجنب ما سبق عرضه (عبر [SeenSnapshot])، ويخلط المواد والصيغ والخيارات عشوائياً.
+ *
+ * ضمانات الصحة: الخيارات الصحيحة اقتباسات حرفية من النص؛ والخيارات الخاطئة تُصنع بتغيير تفصيل واحد
+ * (مقدار، إحالة، نفي، طرف…) ثم يُرفض التغيير إن ورد محيطه حرفياً في أي موضع من القانون.
+ */
+class QuizEngine(val law: LawIndex) {
+
+    // ───────────────────────── أدوات عامة ─────────────────────────
+
+    private fun a(art: ArtInfo) = "${law.label} ${art.art.number}"
+    private fun t() = law.title
+
+    private fun <T> List<T>.pick(r: Random): T = this[r.nextInt(size)]
+
+    private fun weighted(r: Random, w: DoubleArray): Int {
+        var sum = 0.0
+        for (x in w) sum += x
+        if (sum <= 0) return r.nextInt(w.size)
+        var x = r.nextDouble() * sum
+        for (i in w.indices) { x -= w[i]; if (x <= 0) return i }
+        return w.size - 1
+    }
+
+    private fun fingerprint(kind: QuizKind, stem: String, options: List<String>): String {
+        val s = kind.code + "|" + QText.norm(stem) + "|" + options.map { QText.norm(it) }.sorted().joinToString("¦")
+        var h = -3750763034362895579L
+        for (b in s.toByteArray(Charsets.UTF_8)) { h = h xor (b.toLong() and 0xff); h *= 0x100000001b3L }
+        return java.lang.Long.toHexString(h)
+    }
+
+    private fun tokJoin(text: String) = QText.tokenize(text).joinToString(" ") { it.norm }
+
+    /** وجود متحفّظ: لا نشترط حدّ الكلمة في البداية (حتى لا تفوتنا «ولا يجوز» عند البحث عن «لا يجوز»). */
+    private fun inLaw(text: String): Boolean = law.tokCorpus.contains(tokJoin(text) + " ")
+
+    private fun windowOf(newText: String, from: Int, to: Int): String {
+        val toks = QText.tokenize(newText)
+        if (toks.isEmpty()) return ""
+        var lo = toks.indexOfFirst { it.end > from }; if (lo < 0) lo = 0
+        var hi = toks.indexOfLast { it.start < to }; if (hi < 0) hi = toks.size - 1
+        val f = maxOf(0, lo - 3); val e = minOf(toks.size - 1, hi + 3)
+        return (f..e).joinToString(" ") { toks[it].norm }
+    }
+
+    private fun windowExists(w: String) = w.isNotEmpty() && law.tokCorpus.contains("$w ")
+
+    // ───────────────────────── صلاحية الجمل ─────────────────────────
+
+    private fun good(s: Sent, strict: Boolean): Boolean {
+        if (s.isItem) return false
+        val w = s.wordCount
+        if (w < 6 || w > (if (strict) 28 else 34) || s.text.length > (if (strict) 165 else 200)) return false
+        if (s.text.trimEnd().endsWith(":")) return false
+        if (QText.startsWithConnector(s.text)) return false
+        if (QText.hasAnaphora(s.text)) return false
+        if (s.text.any { it in 'a'..'z' || it in 'A'..'Z' }) return false
+        return true
+    }
+
+    /** نص الجملة للعرض: بلا ترقيم نهائي، وبلا «و» العطف الأولى إن كان ما بعدها كلمة شائعة في القانون. */
+    private fun display(text: String): String {
+        var s = QText.trimEnd(text)
+        val toks = QText.tokenize(s)
+        val f = toks.firstOrNull()
+        if (f != null && f.core.length > 3 && f.core.startsWith("و")) {
+            val rest = f.norm.substring(1)
+            if ((law.tokenFreq[rest] ?: 0) >= 3) s = s.substring(f.start + 1).trim()
+        }
+        return s
+    }
+
+    // ───────────────────────── التغييرات (صنع العبارات الخاطئة) ─────────────────────────
+
+    private class Mut(val text: String, val window: String)
+
+    private fun styleOf(q: QText.Quantity) = when {
+        q.unit == "fraction" -> "frac"
+        q.text.contains('(') -> "echo"
+        q.digits -> "digits"
+        else -> "words"
+    }
+
+    private fun mutQuantity(s: Sent, art: ArtInfo, r: Random): Mut? {
+        if (s.quantities.isEmpty()) return null
+        val q = s.quantities.pick(r)
+        val st = styleOf(q)
+        val cands = law.quantityPool.filter { it.key !in art.quantityKeys && styleOf(it) == st }
+        if (cands.isEmpty()) return null
+        val same = cands.filter { it.unit == q.unit }
+        val pool = if (same.isNotEmpty() && r.nextDouble() < 0.7) same else cands
+        val rep = pool.pick(r)
+        val nt = s.text.substring(0, q.start) + rep.text + s.text.substring(q.end)
+        return Mut(nt, windowOf(nt, q.start, q.start + rep.text.length))
+    }
+
+    private fun mutRef(s: Sent, art: ArtInfo, r: Random): Mut? {
+        val refs = s.refs.filter { it.label == "المادة" || it.label == "الفصل" }
+        if (refs.isEmpty()) return null
+        val ref = refs.pick(r)
+        val own = art.art.number.toIntOrNull()
+        val nums = law.numericArticleNumbers.filter { it != ref.number && it != own && it !in art.refNumbers }
+        if (nums.isEmpty()) return null
+        val near = nums.filter { Math.abs(it - ref.number) in 1..9 }
+        val n = if (near.isNotEmpty() && r.nextDouble() < 0.5) near.pick(r) else nums.pick(r)
+        val nt = s.text.substring(0, ref.start) + n + s.text.substring(ref.end)
+        return Mut(nt, windowOf(nt, ref.start, ref.start + n.toString().length))
+    }
+
+    private val negators: Set<String> = listOf("لا", "ولا", "فلا", "غير", "دون", "بدون", "ليس", "ليست", "عدم", "لم", "لن", "إلا", "باستثناء", "ماعدا")
+        .map { QText.norm(it) }.toSet()
+    private val negNorm = QText.norm("لا")
+    private val triggers: Set<String> = listOf("يجوز", "يمكن", "يحق", "يجب", "يتعين", "يلتزم", "يسقط", "تسقط", "ينقضي", "تنقضي", "يقبل", "تقبل", "يعتبر", "تعتبر", "يسري", "تسري", "يترتب", "تترتب", "ينتج", "تنتج", "يبقى", "تبقى")
+        .map { QText.norm(it) }.toSet()
+
+    private fun prefixOf(norm: String, set: Set<String>): String? {
+        if (norm in set) return ""
+        if (norm.length > 2 && (norm[0] == 'و' || norm[0] == 'ف') && norm.substring(1) in set) return norm.substring(0, 1)
+        return null
+    }
+
+    private fun mutNegation(s: Sent, art: ArtInfo, r: Random): Mut? {
+        val toks = s.toks
+        val k = toks.indexOfFirst { prefixOf(it.norm, triggers) != null }
+        if (k < 0 || k > 9) return null
+        val tk = toks[k]
+        val pfx = prefixOf(tk.norm, triggers)!!
+        val prev = toks.getOrNull(k - 1)
+        val removing = prev != null && (prev.norm == negNorm || prev.norm == "و$negNorm" || prev.norm == "ف$negNorm") && prev.end <= tk.start && tk.start - prev.end <= 2
+        // لا يوجد أي نافٍ آخر في الجملة
+        val others = toks.filterIndexed { i, x -> !(removing && i == k - 1) && x.norm in negators }
+        if (others.isNotEmpty()) return null
+        if (toks.any { it.norm == QText.norm("إذا") && false }) return null
+        val nt: String
+        val from: Int
+        val to: Int
+        if (removing) {
+            val p = prev!!
+            val keep = if (p.norm.length > negNorm.length) p.norm.substring(0, 1) else ""
+            nt = s.text.substring(0, p.start) + keep + s.text.substring(tk.start)
+            from = p.start; to = p.start + keep.length + (tk.end - tk.start)
+        } else {
+            val ins = if (pfx.isEmpty()) "لا " else pfx + "لا " + tk.core.substring(1)
+            if (pfx.isEmpty()) {
+                nt = s.text.substring(0, tk.start) + ins + s.text.substring(tk.start)
+                from = tk.start; to = tk.start + ins.length + (tk.end - tk.start)
+            } else {
+                nt = s.text.substring(0, tk.start) + ins + s.text.substring(tk.end)
+                from = tk.start; to = tk.start + ins.length
+            }
+        }
+        return Mut(nt, windowOf(nt, from, to))
+    }
+
+    private val antonyms: List<Pair<String, String>> = listOf(
+        "باطلا" to "صحيحا", "باطلة" to "صحيحة", "باطل" to "صحيح",
+        "إجباريا" to "اختياريا", "اختياريا" to "إجباريا", "إجباري" to "اختياري", "اختياري" to "إجباري",
+        "قبل" to "بعد", "بعد" to "قبل",
+        "يقل" to "يزيد", "تقل" to "تزيد", "يزيد" to "يقل", "تزيد" to "تقل",
+        "أقل" to "أكثر", "أكثر" to "أقل", "أدنى" to "أقصى", "أقصى" to "أدنى",
+        "أولا" to "ثانيا", "الأخير" to "الأول",
+    )
+    private val antNorm = antonyms.map { QText.norm(it.first) to it.second }
+
+    private fun mutAntonym(s: Sent, art: ArtInfo, r: Random): Mut? {
+        val toks = s.toks
+        val idxs = ArrayList<Pair<Int, Int>>() // token idx → antonym idx
+        for ((i, tk) in toks.withIndex()) for ((j, p) in antNorm.withIndex()) if (tk.norm == p.first) idxs.add(i to j)
+        if (idxs.isEmpty()) return null
+        // اجعل التغيير على كلمة واحدة فقط وتأكد من عدم وجود نقيضها في الجملة
+        val (i, j) = idxs.pick(r)
+        val rep = antNorm[j].second
+        val repNorm = QText.norm(rep)
+        if (toks.any { it.norm == repNorm }) return null
+        val tk = toks[i]
+        val nt = s.text.substring(0, tk.start) + rep + s.text.substring(tk.end)
+        return Mut(nt, windowOf(nt, tk.start, tk.start + rep.length))
+    }
+
+    private val rolePairs: List<Pair<String, String>> = listOf(
+        "الزوج" to "الزوجة", "الأب" to "الأم", "المدين" to "الدائن", "البائع" to "المشتري", "المؤجر" to "المكتري",
+        "الراهن" to "المرتهن", "الموكل" to "الوكيل", "العامل" to "المشغل",
+    ).flatMap { listOf(it, it.second to it.first) }
+    private val roleNorm = rolePairs.map { QText.norm(it.first) to it.second }
+
+    private fun mutRole(s: Sent, art: ArtInfo, r: Random): Mut? {
+        val toks = s.toks
+        val hits = ArrayList<Triple<Int, String, Int>>()
+        for ((i, tk) in toks.withIndex()) for ((j, p) in roleNorm.withIndex()) {
+            for (pf in listOf("", "و", "ب", "ف", "ك")) if (tk.norm == pf + p.first) hits.add(Triple(i, pf, j))
+        }
+        if (hits.isEmpty()) return null
+        val (i, pf, j) = hits.pick(r)
+        val orig = roleNorm[j].first
+        val rep = roleNorm[j].second
+        val repNorm = QText.norm(rep)
+        // لا يجوز أن يرد الطرفان معاً في الجملة
+        if (toks.any { it.norm.removePrefix("و").removePrefix("ب").removePrefix("ف").removePrefix("ك") == repNorm }) return null
+        val tk = toks[i]
+        val nt = s.text.substring(0, tk.start) + pf + rep + s.text.substring(tk.end)
+        return Mut(nt, windowOf(nt, tk.start, tk.start + pf.length + rep.length))
+    }
+
+    /** يحاول صنع نسخة خاطئة من جملة؛ يعيد null إن لم ينجح تغيير آمن. */
+    private fun mutate(s: Sent, art: ArtInfo, r: Random): String? {
+        val order = (0..4).toMutableList().also { it.shuffle(r) }
+        for (m in order) {
+            val mu = when (m) {
+                0 -> mutQuantity(s, art, r)
+                1 -> mutNegation(s, art, r)
+                2 -> mutRef(s, art, r)
+                3 -> mutAntonym(s, art, r)
+                else -> mutRole(s, art, r)
+            } ?: continue
+            if (mu.text == s.text) continue
+            val shown = display(mu.text)
+            if (shown.length > 240 || shown == display(s.text)) continue
+            if (windowExists(mu.window)) continue
+            if (inLaw(mu.text) || inLaw(shown)) continue
+            return shown
+        }
+        return null
+    }
+
+    // ───────────────────────── قدرات المواد ─────────────────────────
+
+    private val capCache = arrayOfNulls<Set<QuizKind>>(law.arts.size)
+
+    private fun caps(art: ArtInfo): Set<QuizKind> {
+        capCache[art.idx]?.let { return it }
+        val c = HashSet<QuizKind>()
+        val weak = art.sents.count { good(it, false) }
+        if (weak >= 3) c.add(QuizKind.STATEMENTS)
+        if (art.sents.any { good(it, true) }) c.add(QuizKind.STATEMENTS_LAW)
+        if (art.sents.any { !it.isItem && it.quantities.isNotEmpty() && it.wordCount in 5..70 }) c.add(QuizKind.CLOZE_QUANTITY)
+        if (art.quantities.isNotEmpty()) c.add(QuizKind.QUANTITIES_IN_ARTICLE)
+        if (art.sents.any { good(it, true) && it.wordCount in 8..32 && it.text.length <= 200 }) c.add(QuizKind.WHICH_ARTICLE)
+        if (art.lists.any { it.intro.length <= 200 && it.items.count { x -> usableItem(x) } >= 3 }) c.add(QuizKind.LIST_MEMBERSHIP)
+        if (art.sents.any { !it.isItem && it.refs.any { r -> r.label == "المادة" || r.label == "الفصل" } && it.wordCount in 6..60 }) c.add(QuizKind.ARTICLE_REFERENCE)
+        if (art.defs.isNotEmpty()) c.add(QuizKind.DEFINITION)
+        capCache[art.idx] = c
+        return c
+    }
+
+    // ───────────────────────── بناء الأسئلة ─────────────────────────
+
+    private class Opt(val text: String, val correct: Boolean, val note: String)
+
+    private fun finish(kind: QuizKind, stem: String, opts: List<Opt>, sources: List<ArtInfo>, header: String, r: Random): QuizQuestion? {
+        if (opts.size < 3) return null
+        val norms = opts.map { QText.norm(it.text) }
+        if (norms.toSet().size != opts.size) return null
+        if (opts.any { it.text.isBlank() || it.text.length > 260 }) return null
+        val sh = opts.shuffled(r)
+        val options = sh.mapIndexed { i, o -> QuizOption("o${i + 1}", o.text) }
+        val correct = sh.withIndex().filter { it.value.correct }.map { "o${it.index + 1}" }.toSet()
+        val sb = StringBuilder()
+        if (header.isNotBlank()) sb.append(header).append('\n')
+        val groups = LinkedHashMap<String, MutableList<Int>>()
+        for ((i, o) in sh.withIndex()) groups.getOrPut((if (o.correct) "✔ " else "✘ ") + o.note) { ArrayList() }.add(i + 1)
+        for ((note, nums) in groups) {
+            sb.append(if (nums.size == 1) "الخيار ${nums[0]}: " else "الخيارات ${nums.joinToString("، ")}: ").append(note).append('\n')
+        }
+        val keys = sources.map { it.art.key }.distinct()
+        val fp = fingerprint(kind, stem, opts.map { it.text })
+        return QuizQuestion("q_$fp", law.lawId, stem, options, correct, sb.toString().trim(), keys, kind, fp)
+    }
+
+    private fun truthCount(n: Int, r: Random): Int {
+        val w = DoubleArray(n + 1)
+        w[0] = 0.12; w[n] = 0.14
+        for (i in 1 until n) w[i] = 0.74 / (n - 1)
+        return weighted(r, w)
+    }
+
+    // 1) عبارات من مادة واحدة
+    private fun qStatements(art: ArtInfo, r: Random): QuizQuestion? {
+        val pool = art.sents.filter { good(it, false) }.distinctBy { it.norm }
+        if (pool.size < 3) return null
+        val n = if (pool.size >= 5 && r.nextDouble() < 0.35) 5 else if (pool.size >= 4) 4 else 3
+        var t = truthCount(n, r)
+        val shuffled = pool.shuffled(r)
+        var f = n - t
+        val muts = ArrayList<Pair<Sent, String>>()
+        for (s in shuffled) {
+            if (muts.size >= f) break
+            mutate(s, art, r)?.let { muts.add(s to it) }
+        }
+        f = minOf(f, muts.size)
+        t = n - f
+        val used = muts.map { it.first }.toSet()
+        val trues = shuffled.filter { it !in used }.take(t)
+        if (trues.size < t) return null
+        val inverse = f >= 1 && r.nextDouble() < 0.3
+        val opts = ArrayList<Opt>()
+        for (s in trues) { val d = display(s.text); opts.add(Opt(d, !inverse, "عبارة صحيحة مطابقة لنص ${a(art)}.")) }
+        for ((s, m) in muts.take(f)) opts.add(Opt(m, inverse, "عبارة خاطئة؛ الصواب في ${a(art)}: «${display(s.text)}»."))
+        if (tooSimilar(opts.map { it.text })) return null
+        val stem = if (!inverse) listOf(
+            "وفق ${a(art)} من ${t()}: أيّ العبارات الآتية صحيحة؟",
+            "اعتماداً على نص ${a(art)} من ${t()}، اختر العبارات المطابقة لأحكامها:",
+            "حدّد العبارات الصحيحة وفق أحكام ${a(art)} من ${t()}:",
+            "ما الذي يصحّ قوله بشأن ما نصّت عليه ${a(art)} من ${t()}؟",
+        ).pick(r) else listOf(
+            "وفق ${a(art)} من ${t()}: أيّ العبارات الآتية خاطئة؟",
+            "اختر العبارات التي تخالف ما نصّت عليه ${a(art)} من ${t()}:",
+            "حدّد العبارات غير المطابقة لأحكام ${a(art)} من ${t()}:",
+        ).pick(r)
+        return finish(QuizKind.STATEMENTS, stem, opts, listOf(art), "", r)
+    }
+
+    private fun tooSimilar(texts: List<String>): Boolean {
+        val ids = texts.map { law.idsOf(it) }
+        for (i in ids.indices) for (j in i + 1 until ids.size) if (law.similarity(ids[i], ids[j]) > 0.62) return true
+        return false
+    }
+
+    // 2) عبارات من مواد مختلفة
+    private fun qStatementsLaw(first: ArtInfo, r: Random, avoid: Set<Int>, wArt: (ArtInfo) -> Double): QuizQuestion? {
+        val n = if (r.nextDouble() < 0.3) 5 else 4
+        val cand = ArrayList<ArtInfo>()
+        cand.add(first)
+        val others = law.arts.filter { it.idx != first.idx && QuizKind.STATEMENTS_LAW in caps(it) }
+        if (others.size < n) return null
+        val w = DoubleArray(others.size) { wArt(others[it]) * (if (others[it].idx in avoid) 0.1 else 1.0) }
+        val taken = HashSet<Int>()
+        while (cand.size < n + 2 && taken.size < others.size) {
+            val i = weighted(r, w)
+            if (!taken.add(i)) continue
+            cand.add(others[i])
+        }
+        val picks = cand.shuffled(r)
+        var t = truthCount(n, r)
+        var f = n - t
+        val muts = ArrayList<Triple<ArtInfo, Sent, String>>()
+        val truesA = ArrayList<Pair<ArtInfo, Sent>>()
+        for (art in picks) {
+            val ss = art.sents.filter { good(it, true) }.shuffled(r)
+            if (ss.isEmpty()) continue
+            if (muts.size < f) {
+                var done = false
+                for (s in ss.take(3)) { val m = mutate(s, art, r); if (m != null) { muts.add(Triple(art, s, m)); done = true; break } }
+                if (done) continue
+            }
+            if (truesA.size < n - f) truesA.add(art to ss.first())
+            if (muts.size >= f && truesA.size >= n - f) break
+        }
+        f = muts.size.coerceAtMost(f)
+        t = n - f
+        val trues = truesA.take(t)
+        if (trues.size < t || muts.size < f) return null
+        val inverse = f >= 1 && r.nextDouble() < 0.3
+        val opts = ArrayList<Opt>()
+        for ((art, s) in trues) opts.add(Opt(display(s.text), !inverse, "عبارة صحيحة (${a(art)})."))
+        for ((art, s, m) in muts.take(f)) opts.add(Opt(m, inverse, "عبارة خاطئة؛ الصواب في ${a(art)}: «${display(s.text)}»."))
+        if (opts.size != n || tooSimilar(opts.map { it.text })) return null
+        val stem = if (!inverse) listOf(
+            "وفق ${t()}: أيّ العبارات الآتية صحيحة؟",
+            "اعتماداً على أحكام ${t()}، اختر العبارات الصحيحة:",
+            "من بين العبارات الآتية، حدّد ما يتفق مع ${t()}:",
+        ).pick(r) else listOf(
+            "وفق ${t()}: أيّ العبارات الآتية خاطئة؟",
+            "اعتماداً على أحكام ${t()}، اختر العبارات غير الصحيحة:",
+            "من بين العبارات الآتية، حدّد ما يخالف ${t()}:",
+        ).pick(r)
+        val srcs = (trues.map { it.first } + muts.take(f).map { it.first })
+        return finish(QuizKind.STATEMENTS_LAW, stem, opts, srcs, "", r)
+    }
+
+    // 3) إكمال عبارة بمقدار
+    private fun qClozeQuantity(art: ArtInfo, r: Random): QuizQuestion? {
+        val ss = art.sents.filter { !it.isItem && it.quantities.isNotEmpty() && it.wordCount in 5..70 }
+        if (ss.isEmpty()) return null
+        val s = ss.pick(r)
+        val q = s.quantities.pick(r)
+        val st = styleOf(q)
+        val pool = law.quantityPool.filter { it.key !in art.quantityKeys && styleOf(it) == st }
+        val distinct = LinkedHashMap<String, QText.Quantity>()
+        val same = pool.filter { it.unit == q.unit }.shuffled(r)
+        val diff = pool.filter { it.unit != q.unit }.shuffled(r)
+        for (x in same.take(2) + diff + same.drop(2)) { distinct.putIfAbsent(x.key, x); if (distinct.size >= 4) break }
+        if (distinct.size < 4) return null
+        val withheld = r.nextDouble() < 0.18
+        val dist = distinct.values.toList()
+        val opts = ArrayList<Opt>()
+        val blank = "______"
+        if (withheld) dist.take(4).forEach { opts.add(Opt(it.text, false, "ليس هو المقدار الوارد في النص.")) }
+        else {
+            opts.add(Opt(q.text, true, "هو المقدار الوارد في النص."))
+            dist.take(3).forEach { opts.add(Opt(it.text, false, "ليس هو المقدار الوارد في النص.")) }
+        }
+        // نص الاقتباس مع الفراغ
+        val tk = s.toks
+        val qi = tk.indexOfFirst { it.start >= q.start - q.prefix.length }.let { if (it < 0) 0 else it }
+        var quote: String
+        val full = s.text.substring(0, q.start) + blank + s.text.substring(q.end)
+        if (full.length <= 230) quote = QText.trimEnd(full)
+        else {
+            val lo = maxOf(0, qi - 11)
+            val hi = minOf(tk.size - 1, qi + 14)
+            val a0 = tk[lo].start
+            val b0 = tk[hi].end
+            val seg = s.text.substring(a0, b0)
+            val rel = q.start - a0
+            quote = (if (lo > 0) "… " else "") + seg.substring(0, rel) + blank + seg.substring(rel + (q.end - q.start)) + (if (hi < tk.size - 1) " …" else "")
+        }
+        val stem = listOf(
+            "أكمل ما نصّت عليه ${a(art)} من ${t()}:\n«$quote»",
+            "اختر ما يملأ الفراغ في عبارة ${a(art)} من ${t()}:\n«$quote»",
+            "وفق ${a(art)} من ${t()}، أيّ المقادير الآتية يكمل العبارة التالية؟\n«$quote»",
+        ).pick(r)
+        val header = "نص ${a(art)}: «${display(s.text)}»" + if (withheld) "\nالمقدار الصحيح «${q.text}» لم يكن بين الخيارات." else ""
+        return finish(QuizKind.CLOZE_QUANTITY, stem, opts, listOf(art), header, r)
+    }
+
+    // 4) أي المقادير وردت في المادة
+    private fun qQuantitiesIn(art: ArtInfo, r: Random): QuizQuestion? {
+        val qs = art.quantities
+        if (qs.isEmpty()) return null
+        val byStyle = qs.groupBy { styleOf(it) }
+        val st = byStyle.keys.toList().pick(r)
+        val own = LinkedHashMap<String, QText.Quantity>()
+        for (x in byStyle[st]!!.shuffled(r)) own.putIfAbsent(x.key, x)
+        val pool = law.quantityPool.filter { it.key !in art.quantityKeys && styleOf(it) == st }
+        val dist = LinkedHashMap<String, QText.Quantity>()
+        for (x in pool.shuffled(r)) { dist.putIfAbsent(x.key, x); if (dist.size >= 5) break }
+        val n = if (own.size >= 3 && dist.size >= 2 && r.nextDouble() < 0.3) 5 else 4
+        if (own.size + dist.size < n || dist.size < 1) return null
+        var tt = truthCount(n, r)
+        tt = tt.coerceAtMost(own.size).coerceAtLeast(n - dist.size)
+        if (tt > own.size) return null
+        val opts = ArrayList<Opt>()
+        own.values.toList().take(tt).forEach { x -> opts.add(Opt(x.text, true, "ورد في ${a(art)}.")) }
+        dist.values.toList().take(n - tt).forEach { x -> opts.add(Opt(x.text, false, "لم يرد في ${a(art)}.")) }
+        val stem = listOf(
+            "أيّ المقادير الآتية (آجال أو مبالغ أو نسب) ورد في ${a(art)} من ${t()}؟",
+            "حدّد المقادير التي نصّت عليها ${a(art)} من ${t()}:",
+            "وفق ${a(art)} من ${t()}، أيّ ممّا يأتي ورد في نصّها؟",
+        ).pick(r)
+        val header = "نص ${a(art)}: «${QText.trimEnd(art.art.text.replace('\n', ' '))}»".let { if (it.length > 420) it.take(417) + "…»" else it }
+        return finish(QuizKind.QUANTITIES_IN_ARTICLE, stem, opts, listOf(art), header, r)
+    }
+
+    // 5) أي مادة تنص على العبارة
+    private fun qWhichArticle(art: ArtInfo, r: Random): QuizQuestion? {
+        val ss = art.sents.filter { good(it, true) && it.wordCount in 8..32 && it.text.length <= 200 }.shuffled(r)
+        for (s in ss.take(3)) {
+            val holders = (law.sentenceArts[s.norm] ?: continue).toList()
+            if (holders.size > 3) continue
+            if (law.maxSimilarityOutside(s, holders.toSet()) >= 0.6) continue
+            val n = if (r.nextDouble() < 0.25) 5 else 4
+            val withheld = r.nextDouble() < 0.15
+            val shown = if (withheld) emptyList() else holders.shuffled(r).take(if (holders.size > 1) 1 + r.nextInt(holders.size) else 1)
+            val bad = HashSet<Int>(holders)
+            // مواد مجاورة وبعيدة، بشرط ألا تحوي عبارة مشابهة
+            val order = (law.arts.indices).filter { it !in bad }
+            val near = order.filter { Math.abs(it - art.idx) <= 14 }.shuffled(r)
+            val far = order.filter { Math.abs(it - art.idx) > 14 }.shuffled(r)
+            val dists = ArrayList<ArtInfo>()
+            for (i in near.take(n) + far) {
+                if (dists.size >= n - shown.size) break
+                val cand = law.arts[i]
+                if (cand.sents.any { law.similarity(s.ids, it.ids) >= 0.45 }) continue
+                dists.add(cand)
+            }
+            if (dists.size < n - shown.size) continue
+            val opts = ArrayList<Opt>()
+            shown.forEach { opts.add(Opt("${law.label} ${law.arts[it].art.number}", true, "${law.label} ${law.arts[it].art.number} هي التي تنص على العبارة.")) }
+            dists.forEach { opts.add(Opt("${law.label} ${it.art.number}", false, "لا تنص ${law.label} ${it.art.number} على هذه العبارة.")) }
+            val q = display(s.text)
+            val stem = listOf(
+                "أيّ ${law.labelPlural} الآتية تنصّ في ${t()} على ما يلي؟\n«$q»",
+                "حدّد ${law.labelPlural} من ${t()} التي ورد فيها النص الآتي:\n«$q»",
+                "وفق ${t()}، أين وردت العبارة التالية؟\n«$q»",
+            ).pick(r)
+            val srcs = holders.map { law.arts[it] }
+            val header = "ورد هذا النص في " + srcs.joinToString("، ") { a(it) } + "."
+            return finish(QuizKind.WHICH_ARTICLE, stem, opts, srcs, header, r)
+        }
+        return null
+    }
+
+    // 6) عناصر قائمة
+    private val allLists: List<Triple<ArtInfo, ListBlock, IntArray>> by lazy {
+        law.arts.flatMap { ar -> ar.lists.map { Triple(ar, it, law.idsOf(it.intro)) } }
+    }
+
+    private fun usableItem(x: String) = QText.wordCount(x) in 1..14 && !x.contains('\n')
+
+    private fun qListMembership(art: ArtInfo, r: Random): QuizQuestion? {
+        val lists = art.lists.filter { it.intro.length <= 200 && it.items.count { x -> usableItem(x) } >= 3 }
+        if (lists.isEmpty()) return null
+        val lb = lists.pick(r)
+        val introIds = law.idsOf(lb.intro)
+        val own = lb.items.filter { usableItem(it) }.distinctBy { QText.norm(it) }
+        val avgLen = own.map { QText.wordCount(it) }.average()
+        val ownIds = art.lists.flatMap { it.items }.map { law.idsOf(it) }
+        // مرشّحو التمويه: بنود قوائم أخرى، الأقرب موضوعاً أولاً، وبطول يقارب بنود هذه القائمة
+        val cands = allLists.filter { it.first.idx != art.idx }
+            .map { it to (law.similarity(introIds, it.third) + r.nextDouble() * 0.15) }
+            .sortedByDescending { it.second }.map { it.first }
+            .take(30).flatMap { tr -> tr.second.items.filter { usableItem(it) }.map { it to tr.first } }.shuffled(r)
+        val dist = ArrayList<String>()
+        for ((it2, _) in cands) {
+            if (dist.size >= 5) break
+            val wc = QText.wordCount(it2)
+            if (wc < avgLen * 0.5 - 1 || wc > avgLen * 2.0 + 2) continue
+            val nm = QText.norm(it2)
+            if (nm.length >= 8 && art.norm.contains(nm)) continue
+            val ids = law.idsOf(it2)
+            if (ownIds.any { law.similarity(it, ids) >= 0.5 }) continue
+            if (dist.any { law.similarity(law.idsOf(it), ids) >= 0.5 }) continue
+            dist.add(it2)
+        }
+        val n = if (own.size >= 4 && r.nextDouble() < 0.3) 5 else 4
+        if (dist.size < 1 || own.size + dist.size < n) return null
+        val tt = truthCount(n, r).coerceAtMost(own.size).coerceAtLeast(n - dist.size)
+        if (tt > own.size) return null
+        val opts = ArrayList<Opt>()
+        own.shuffled(r).take(tt).forEach { opts.add(Opt(it, true, "ورد ضمن القائمة في ${a(art)}.")) }
+        dist.take(n - tt).forEach { opts.add(Opt(it, false, "لم يرد ضمن هذه القائمة في ${a(art)}.")) }
+        val stem = listOf(
+            "ورد في ${a(art)} من ${t()} ما يلي:\n«${lb.intro}»\nأيّ العناصر الآتية وردت ضمن هذه القائمة؟",
+            "في سياق «${lb.intro}» (${a(art)} من ${t()})، حدّد ما ورد في النص:",
+            "وفق ${a(art)} من ${t()}، اختر العناصر الواردة ضمن: «${lb.intro}»",
+        ).pick(r)
+        val header = "عناصر القائمة في ${a(art)}: " + own.joinToString("؛ ") { "«$it»" }.let { if (it.length > 380) it.take(377) + "…" else it }
+        return finish(QuizKind.LIST_MEMBERSHIP, stem, opts, listOf(art), header, r)
+    }
+
+    // 7) إكمال إحالة
+    private fun qReference(art: ArtInfo, r: Random): QuizQuestion? {
+        val ss = art.sents.filter { !it.isItem && it.wordCount in 6..60 && it.refs.any { x -> x.label == "المادة" || x.label == "الفصل" } }
+        if (ss.isEmpty()) return null
+        val s = ss.pick(r)
+        val refs = s.refs.filter { it.label == "المادة" || it.label == "الفصل" }
+        val ref = refs.pick(r)
+        val own = art.art.number.toIntOrNull()
+        val nums = law.numericArticleNumbers.filter { it != ref.number && it != own && it !in art.refNumbers }
+        if (nums.size < 6) return null
+        val near = nums.filter { Math.abs(it - ref.number) in 1..12 }.shuffled(r)
+        val far = nums.shuffled(r)
+        val dist = LinkedHashSet<Int>()
+        for (x in near.take(2) + far) { dist.add(x); if (dist.size >= 4) break }
+        if (dist.size < 4) return null
+        val withheld = r.nextDouble() < 0.15
+        val opts = ArrayList<Opt>()
+        if (withheld) dist.take(4).forEach { opts.add(Opt(it.toString(), false, "ليس رقم المادة المُحال إليها.")) }
+        else {
+            opts.add(Opt(ref.number.toString(), true, "هو رقم المادة المُحال إليها."))
+            dist.take(3).forEach { opts.add(Opt(it.toString(), false, "ليس رقم المادة المُحال إليها.")) }
+        }
+        val full = s.text.substring(0, ref.start) + "____" + s.text.substring(ref.end)
+        val quote = if (full.length <= 240) QText.trimEnd(full) else {
+            val tk = s.toks
+            val qi = tk.indexOfFirst { it.end > ref.start }.let { if (it < 0) 0 else it }
+            val lo = maxOf(0, qi - 10); val hi = minOf(tk.size - 1, qi + 12)
+            val a0 = tk[lo].start; val b0 = tk[hi].end
+            val seg = s.text.substring(a0, b0); val rel = ref.start - a0
+            (if (lo > 0) "… " else "") + seg.substring(0, rel) + "____" + seg.substring(rel + (ref.end - ref.start)) + (if (hi < tk.size - 1) " …" else "")
+        }
+        val stem = listOf(
+            "تحيل ${a(art)} من ${t()} إلى مادة أخرى. أكمل الإحالة:\n«$quote»",
+            "اختر رقم ${law.label} الذي يكمل الإحالة في ${a(art)} من ${t()}:\n«$quote»",
+        ).pick(r)
+        val header = "نص ${a(art)}: «${display(s.text)}»" + if (withheld) "\nالرقم الصحيح ${ref.number} لم يكن بين الخيارات." else ""
+        return finish(QuizKind.ARTICLE_REFERENCE, stem, opts, listOf(art), header, r)
+    }
+
+    // 8) تعريف مصطلح
+    private val allDefs: List<Definition> by lazy { law.arts.flatMap { it.defs } }
+
+    private fun qDefinition(art: ArtInfo, r: Random): QuizQuestion? {
+        val d = art.defs.pick(r)
+        val dIds = law.idsOf(d.def)
+        val reverse = r.nextDouble() < 0.35
+        val others = allDefs.filter { it.sent.art != art.idx && QText.norm(it.term) != QText.norm(d.term) && law.similarity(law.idsOf(it.def), dIds) < 0.5 }.shuffled(r)
+        val picked = ArrayList<Definition>()
+        for (o in others) {
+            if (picked.size >= 4) break
+            if (picked.any { QText.norm(it.term) == QText.norm(o.term) }) continue
+            picked.add(o)
+        }
+        if (picked.size < 4) return null
+        val withheld = r.nextDouble() < 0.15
+        val opts = ArrayList<Opt>()
+        val label = a(art)
+        if (!reverse) {
+            if (withheld) picked.take(4).forEach { opts.add(Opt(it.def, false, "تعريف مصطلح «${it.term}» وليس «${d.term}».")) }
+            else {
+                opts.add(Opt(d.def, true, "هو التعريف الوارد في $label."))
+                picked.take(3).forEach { opts.add(Opt(it.def, false, "تعريف مصطلح «${it.term}» وليس «${d.term}».")) }
+            }
+            val stem = listOf(
+                "وفق ${t()}، ما التعريف الصحيح لـ«${d.term}»؟",
+                "أيّ التعريفات الآتية يطابق ما جاء في ${t()} بشأن «${d.term}»؟",
+            ).pick(r)
+            return finish(QuizKind.DEFINITION, stem, opts, listOf(art), "نص $label: «${display(d.sent.text)}»", r)
+        } else {
+            if (withheld) picked.take(4).forEach { opts.add(Opt(it.term, false, "«${it.term}» مصطلح آخر.")) }
+            else {
+                opts.add(Opt(d.term, true, "هو المصطلح المعرَّف في $label."))
+                picked.take(3).forEach { opts.add(Opt(it.term, false, "«${it.term}» مصطلح آخر.")) }
+            }
+            val stem = listOf(
+                "ينطبق التعريف الآتي، حسب ${t()}، على:\n«${d.def}»",
+                "في ${t()}: «${d.def}». أيّ المصطلحات الآتية يقصد به ذلك؟",
+            ).pick(r)
+            return finish(QuizKind.DEFINITION, stem, opts, listOf(art), "نص $label: «${display(d.sent.text)}»", r)
+        }
+    }
+
+    // ───────────────────────── المنسّق ─────────────────────────
+
+    private val kindWeight = mapOf(
+        QuizKind.STATEMENTS to 24.0, QuizKind.STATEMENTS_LAW to 15.0, QuizKind.CLOZE_QUANTITY to 15.0,
+        QuizKind.QUANTITIES_IN_ARTICLE to 7.0, QuizKind.WHICH_ARTICLE to 8.0, QuizKind.LIST_MEMBERSHIP to 12.0,
+        QuizKind.ARTICLE_REFERENCE to 6.0, QuizKind.DEFINITION to 9.0,
+    )
+
+    private fun make(kind: QuizKind, art: ArtInfo, r: Random, avoid: Set<Int>, wArt: (ArtInfo) -> Double): QuizQuestion? = when (kind) {
+        QuizKind.STATEMENTS -> qStatements(art, r)
+        QuizKind.STATEMENTS_LAW -> qStatementsLaw(art, r, avoid, wArt)
+        QuizKind.CLOZE_QUANTITY -> qClozeQuantity(art, r)
+        QuizKind.QUANTITIES_IN_ARTICLE -> qQuantitiesIn(art, r)
+        QuizKind.WHICH_ARTICLE -> qWhichArticle(art, r)
+        QuizKind.LIST_MEMBERSHIP -> qListMembership(art, r)
+        QuizKind.ARTICLE_REFERENCE -> qReference(art, r)
+        QuizKind.DEFINITION -> qDefinition(art, r)
+    }
+
+    private val capableByKind: Map<QuizKind, List<ArtInfo>> by lazy {
+        QuizKind.values().associateWith { k -> law.arts.filter { k in caps(it) } }
+    }
+
+    /** عدد المواد التي تصلح مصدراً لسؤال واحد على الأقل. */
+    val usableArticles: Int by lazy { law.arts.count { caps(it).isNotEmpty() } }
+
+    /**
+     * يولّد [count] سؤالاً جديداً. لا يوجد سقف لبنك الأسئلة: إن استُنفدت المواد التي لم تُسأل بعد، يعيد
+     * المحرك المواد نفسها بصيغ وخيارات مختلفة، ولا يكرر سؤالاً بصمته مسجّلة في [seen].
+     */
+    fun generate(count: Int, seen: SeenSnapshot, r: Random = Random()): List<QuizQuestion> {
+        val out = ArrayList<QuizQuestion>()
+        if (usableArticles == 0) return out
+        val batchFp = HashSet<String>()
+        val usedArts = HashSet<Int>()
+        val kinds = QuizKind.values()
+        val chosen = IntArray(kinds.size)
+        val failures = IntArray(kinds.size)
+        val disabled = BooleanArray(kinds.size)
+        fun wArt(a0: ArtInfo): Double {
+            val shown = seen.articleShown[a0.art.key] ?: 0
+            val wrong = seen.articleWrong[a0.art.key] ?: 0
+            return (1.0 / (1.0 + 1.5 * shown)) * (1.0 + 0.7 * minOf(wrong, 3)) + 0.004
+        }
+        var attempts = 0
+        val maxAttempts = maxOf(800, count * 100)
+        while (out.size < count && attempts < maxAttempts) {
+            attempts++
+            val relaxed = attempts > maxOf(160, count * 30)
+            val kw = DoubleArray(kinds.size) { i ->
+                if (disabled[i] || capableByKind[kinds[i]]!!.isEmpty()) 0.0
+                else (kindWeight[kinds[i]] ?: 5.0) / (1.0 + 0.4 * chosen[i])
+            }
+            if (kw.all { it == 0.0 }) { if (disabled.any { it }) java.util.Arrays.fill(disabled, false); else break; continue }
+            val ki = weighted(r, kw)
+            val kind = kinds[ki]
+            val pool = capableByKind[kind]!!
+            val w = DoubleArray(pool.size) { i ->
+                val u = pool[i]
+                val seenKinds = seen.articleKinds[u.art.key]
+                wArt(u) * (if (seenKinds != null && kind.code in seenKinds) 0.35 else 1.0) *
+                    (if (u.idx in usedArts) (if (relaxed) 0.6 else 0.03) else 1.0)
+            }
+            val art = pool[weighted(r, w)]
+            val q = try { make(kind, art, r, usedArts, ::wArt) } catch (e: IndexOutOfBoundsException) { null }
+            if (q == null) { if (++failures[ki] >= 60) disabled[ki] = true; continue }
+            if (q.fingerprint in seen.fingerprints || q.fingerprint in batchFp) continue
+            failures[ki] = 0
+            chosen[ki]++
+            batchFp.add(q.fingerprint)
+            for (k in q.sources) law.arts.firstOrNull { it.art.key == k }?.let { usedArts.add(it.idx) }
+            out.add(q)
+        }
+        return out
+    }
+}
